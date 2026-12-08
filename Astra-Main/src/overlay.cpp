@@ -2,6 +2,8 @@
 #include "log.h"
 #include <windows.h>
 #include <psapi.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_4.h>
@@ -35,7 +37,7 @@ ComPtr<ID3D11RenderTargetView> g_renderTarget;
 UINT g_width = 0;
 UINT g_height = 0;
 bool g_ready = false;
-bool g_menuOpen = true;
+bool g_menuOpen = false;   // the game stays fully playable until Insert is pressed
 bool g_insertDown = false;
 bool g_noRender = false;
 unsigned long long g_frames = 0;
@@ -112,6 +114,23 @@ void CenterCursor() {
     g_cursorY = g_height * 0.5f;
     std::lock_guard<std::mutex> lock(g_inputMutex);
     g_pending = PendingInput{};
+}
+
+// Insert toggles the menu. Runs from a window timer (see WndProc) so it works
+// even when the game does not present frames.
+void PollInsert() {
+    const bool down = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
+    if (down == g_insertDown) return;
+    g_insertDown = down;
+    if (!down) return;
+
+    g_menuOpen = !g_menuOpen;
+    if (g_menuOpen) {
+        ClipCursor(nullptr);
+        ReleaseCapture();
+        CenterCursor();
+    }
+    module_log::Line("Insert: menu %s", g_menuOpen ? "open" : "closed");
 }
 
 // Keyboard polling: GTA5 calls GetAsyncKeyState/GetKeyState directly, which is
@@ -201,7 +220,78 @@ void PatchKeyboardPolling() {
     module_log::Line("input: keyboard polling patched in %d modules", count);
 }
 
+// GTA5 reads the keyboard through DirectInput8, which ignores both window
+// messages and the user32 polling state - that is why WASD kept working with
+// the menu open. The device vtable is the same for every object created from
+// dinput8.dll, so patching slot 9 (GetDeviceState) covers the game's devices.
+using GetDeviceStateFn = HRESULT(WINAPI*)(IDirectInputDevice8W*, DWORD, LPVOID);
+GetDeviceStateFn g_realGetDeviceState = nullptr;
+
+HRESULT WINAPI HookedGetDeviceState(IDirectInputDevice8W* device, DWORD cbData, LPVOID data) {
+    if (g_menuOpen) {
+        if (data && cbData) ZeroMemory(data, cbData);
+        return DI_OK;
+    }
+    return g_realGetDeviceState ? g_realGetDeviceState(device, cbData, data) : DIERR_NOTACQUIRED;
+}
+
+void PatchDirectInput() {
+    HMODULE dinput = LoadLibraryW(L"dinput8.dll");
+    if (!dinput) {
+        module_log::Line("input: dinput8.dll not available (%lu)", GetLastError());
+        return;
+    }
+
+    using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
+    auto create = reinterpret_cast<DirectInput8CreateFn>(GetProcAddress(dinput, "DirectInput8Create"));
+    if (!create) {
+        module_log::Line("input: DirectInput8Create not found");
+        return;
+    }
+
+    IDirectInput8W* di8 = nullptr;
+    if (FAILED(create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W,
+            reinterpret_cast<LPVOID*>(&di8), nullptr)) || !di8) {
+        module_log::Line("input: DirectInput8Create failed");
+        return;
+    }
+
+    IDirectInputDevice8W* keyboard = nullptr;
+    if (SUCCEEDED(di8->CreateDevice(GUID_SysKeyboard, &keyboard, nullptr)) && keyboard) {
+        void** vtable = *reinterpret_cast<void***>(keyboard);
+        if (!g_realGetDeviceState)
+            g_realGetDeviceState = reinterpret_cast<GetDeviceStateFn>(vtable[9]);
+
+        DWORD oldProtect = 0;
+        if (VirtualProtect(&vtable[9], sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+            vtable[9] = reinterpret_cast<void*>(&HookedGetDeviceState);
+            VirtualProtect(&vtable[9], sizeof(void*), oldProtect, &oldProtect);
+            module_log::Line("input: DirectInput8 GetDeviceState hooked");
+        } else {
+            module_log::Line("input: DirectInput8 VirtualProtect failed (%lu)", GetLastError());
+        }
+        keyboard->Release();
+    }
+    di8->Release();
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    // Insert is polled from the window's own message thread (throttled), not
+    // from Present: the toggle must work even when the game stopped presenting
+    // frames (minimized, loading, alt-tab). A timer would fire on the thread
+    // that created it - the render thread - which does not pump messages.
+    static DWORD lastPoll = 0;
+    const DWORD now = GetTickCount();
+    if (now - lastPoll >= 30) {
+        lastPoll = now;
+        PollInsert();
+    }
+
+    // Focus transitions are logged: they explain the "game feels minimized"
+    // reports (GTA5 muffles voice chat when it believes it lost focus).
+    if (msg == WM_ACTIVATEAPP || msg == WM_ACTIVATE || msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
+        module_log::Line("focus: msg 0x%X wparam %llu", msg, static_cast<unsigned long long>(wparam));
+
     // Menu closed: the game owns both the mouse and the keyboard.
     if (!g_menuOpen || !ImGui::GetCurrentContext())
         return CallWindowProcW(g_originalWndProc, hwnd, msg, wparam, lparam);
@@ -323,6 +413,7 @@ HRESULT WINAPI HookedPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
         g_originalWndProc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&WndProc)));
         PatchKeyboardPolling();
+        PatchDirectInput();
         g_width = desc.BufferDesc.Width;
         g_height = desc.BufferDesc.Height;
         CenterCursor();
@@ -341,19 +432,7 @@ HRESULT WINAPI HookedPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
         module_log::Line("swapchain resized to %ux%u", g_width, g_height);
     }
 
-    const bool down = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
-    if (down && !g_insertDown) {
-        g_menuOpen = !g_menuOpen;
-        if (g_menuOpen) {
-            // Take the mouse away from the game for as long as the menu is up.
-            ClipCursor(nullptr);
-            ReleaseCapture();
-            CenterCursor();
-        }
-        module_log::Line("Insert: menu %s", g_menuOpen ? "open" : "closed");
-    }
-    g_insertDown = down;
-
+    PollInsert();
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
 
