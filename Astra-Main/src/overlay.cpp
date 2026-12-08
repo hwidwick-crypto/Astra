@@ -1,11 +1,15 @@
 #include "overlay.h"
 #include "log.h"
 #include <windows.h>
+#include <psapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <mutex>
 #include <string>
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -44,32 +48,196 @@ bool FlagExists(const wchar_t* name) {
 }
 float g_animAccent[4] = {0.64f, 0.60f, 0.89f, 1.f};
 
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-    const bool imguiHandled =
-        ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam);
+// --- Input ---------------------------------------------------------------
+// GTA5 registers raw input and polls the keyboard, so classic window messages
+// are not enough: mouse deltas, buttons and the wheel are taken from WM_INPUT,
+// and the keyboard is blocked at the import level while the menu is open.
+struct PendingInput {
+    long dx = 0;
+    long dy = 0;
+    int wheel = 0;
+    int left = -1;    // -1 no event, 0 release, 1 press
+    int right = -1;
+    int middle = -1;
+};
 
-    // While the menu is open the game must not receive input: GTA5 reads the
-    // mouse through raw input (WM_INPUT) and polls the keyboard, so both the
-    // ImGui handler and the game's own window proc have to be cut off.
-    if (g_menuOpen && ImGui::GetCurrentContext()) {
-        switch (msg) {
-        case WM_INPUT:
-        case WM_MOUSEMOVE:
-        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
-        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
-        case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
-        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
-        case WM_XBUTTONDOWN: case WM_XBUTTONUP:
-        case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
-        case WM_CHAR: case WM_SYSCHAR:
-        case WM_SETCURSOR:
-            return TRUE;
-        default:
-            break;
-        }
+std::mutex g_inputMutex;
+PendingInput g_pending;
+float g_cursorX = 0.f;
+float g_cursorY = 0.f;
+bool g_buttonState[3] = {false, false, false};
+
+bool ReadRawMouse(LPARAM lparam, PendingInput& out) {
+    UINT size = 0;
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0)
+        return false;
+    if (size == 0 || size > 1024) return false;
+
+    alignas(8) BYTE buffer[1024];
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER)) != size)
+        return false;
+
+    const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer);
+    if (raw->header.dwType != RIM_TYPEMOUSE) return false;
+
+    const RAWMOUSE& mouse = raw->data.mouse;
+    if (!(mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+        out.dx += mouse.lLastX;
+        out.dy += mouse.lLastY;
     }
 
-    if (imguiHandled) return TRUE;
+    const USHORT flags = mouse.usButtonFlags;
+    if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) out.left = 1;
+    if (flags & RI_MOUSE_LEFT_BUTTON_UP) out.left = 0;
+    if (flags & RI_MOUSE_RIGHT_BUTTON_DOWN) out.right = 1;
+    if (flags & RI_MOUSE_RIGHT_BUTTON_UP) out.right = 0;
+    if (flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) out.middle = 1;
+    if (flags & RI_MOUSE_MIDDLE_BUTTON_UP) out.middle = 0;
+    if (flags & RI_MOUSE_WHEEL) out.wheel += static_cast<short>(mouse.usButtonData);
+    return true;
+}
+
+void MergePending(PendingInput extra) {
+    std::lock_guard<std::mutex> lock(g_inputMutex);
+    g_pending.dx += extra.dx;
+    g_pending.dy += extra.dy;
+    g_pending.wheel += extra.wheel;
+    if (extra.left >= 0) g_pending.left = extra.left;
+    if (extra.right >= 0) g_pending.right = extra.right;
+    if (extra.middle >= 0) g_pending.middle = extra.middle;
+}
+
+void CenterCursor() {
+    g_cursorX = g_width * 0.5f;
+    g_cursorY = g_height * 0.5f;
+    std::lock_guard<std::mutex> lock(g_inputMutex);
+    g_pending = PendingInput{};
+}
+
+// Keyboard polling: GTA5 calls GetAsyncKeyState/GetKeyState directly, which is
+// a global state - that is why WASD moved the character even with the menu up
+// and the game minimized. The imports are redirected while the menu is open.
+using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
+using GetKeyStateFn = SHORT(WINAPI*)(int);
+using GetKeyboardStateFn = BOOL(WINAPI*)(PBYTE);
+
+GetAsyncKeyStateFn g_realGetAsyncKeyState = nullptr;
+GetKeyStateFn g_realGetKeyState = nullptr;
+GetKeyboardStateFn g_realGetKeyboardState = nullptr;
+
+SHORT WINAPI HookedGetAsyncKeyState(int vk) {
+    if (g_menuOpen) return 0;
+    return g_realGetAsyncKeyState ? g_realGetAsyncKeyState(vk) : 0;
+}
+
+SHORT WINAPI HookedGetKeyState(int vk) {
+    if (g_menuOpen) return 0;
+    return g_realGetKeyState ? g_realGetKeyState(vk) : 0;
+}
+
+BOOL WINAPI HookedGetKeyboardState(PBYTE state) {
+    if (g_menuOpen) {
+        if (state) ZeroMemory(state, 256);
+        return TRUE;
+    }
+    return g_realGetKeyboardState ? g_realGetKeyboardState(state) : FALSE;
+}
+
+void PatchImport(HMODULE module, const char* dllName, const char* funcName, void* replacement, void** original) {
+    auto* base = reinterpret_cast<BYTE*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+
+    auto* descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; descriptor->Name; ++descriptor) {
+        const char* moduleName = reinterpret_cast<const char*>(base + descriptor->Name);
+        if (_stricmp(moduleName, dllName) != 0) continue;
+        if (!descriptor->OriginalFirstThunk || !descriptor->FirstThunk) continue;
+
+        auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->OriginalFirstThunk);
+        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->FirstThunk);
+        for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
+            if (IMAGE_SNAP_BY_ORDINAL(thunk->u1.Ordinal)) continue;
+            const auto* import = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + thunk->u1.AddressOfData);
+            if (strcmp(reinterpret_cast<const char*>(import->Name), funcName) != 0) continue;
+
+            if (original && !*original)
+                *original = reinterpret_cast<void*>(iat->u1.Function);
+
+            DWORD oldProtect = 0;
+            if (VirtualProtect(&iat->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+                iat->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
+                VirtualProtect(&iat->u1.Function, sizeof(void*), oldProtect, &oldProtect);
+            }
+        }
+    }
+}
+
+void PatchKeyboardPolling() {
+    HMODULE modules[512]{};
+    DWORD needed = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed)) {
+        module_log::Line("input: EnumProcessModules failed (%lu)", GetLastError());
+        return;
+    }
+
+    const int count = static_cast<int>(needed / sizeof(HMODULE));
+    for (int i = 0; i < count; ++i) {
+        PatchImport(modules[i], "USER32.dll", "GetAsyncKeyState",
+            reinterpret_cast<void*>(&HookedGetAsyncKeyState),
+            reinterpret_cast<void**>(&g_realGetAsyncKeyState));
+        PatchImport(modules[i], "USER32.dll", "GetKeyState",
+            reinterpret_cast<void*>(&HookedGetKeyState),
+            reinterpret_cast<void**>(&g_realGetKeyState));
+        PatchImport(modules[i], "USER32.dll", "GetKeyboardState",
+            reinterpret_cast<void*>(&HookedGetKeyboardState),
+            reinterpret_cast<void**>(&g_realGetKeyboardState));
+    }
+    module_log::Line("input: keyboard polling patched in %d modules", count);
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    // Menu closed: the game owns both the mouse and the keyboard.
+    if (!g_menuOpen || !ImGui::GetCurrentContext())
+        return CallWindowProcW(g_originalWndProc, hwnd, msg, wparam, lparam);
+
+    if (msg == WM_INPUT) {
+        PendingInput pending;
+        if (ReadRawMouse(lparam, pending)) MergePending(pending);
+        return TRUE; // the game never sees the mouse while the menu is up
+    }
+
+    ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam);
+
+    PendingInput key{};
+    switch (msg) {
+    case WM_MOUSEMOVE: {
+        // Position comes from raw deltas; legacy moves are not used.
+        return TRUE;
+    }
+    case WM_LBUTTONDOWN: key.left = 1; MergePending(key); return TRUE;
+    case WM_LBUTTONUP: key.left = 0; MergePending(key); return TRUE;
+    case WM_RBUTTONDOWN: key.right = 1; MergePending(key); return TRUE;
+    case WM_RBUTTONUP: key.right = 0; MergePending(key); return TRUE;
+    case WM_MBUTTONDOWN: key.middle = 1; MergePending(key); return TRUE;
+    case WM_MBUTTONUP: key.middle = 0; MergePending(key); return TRUE;
+    case WM_MOUSEWHEEL: {
+        PendingInput wheel;
+        wheel.wheel = GET_WHEEL_DELTA_WPARAM(wparam);
+        MergePending(wheel);
+        return TRUE;
+    }
+    case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+    case WM_CHAR: case WM_SYSCHAR: case WM_SETCURSOR:
+        return TRUE;
+    default:
+        break;
+    }
     return CallWindowProcW(g_originalWndProc, hwnd, msg, wparam, lparam);
 }
 
@@ -154,8 +322,10 @@ HRESULT WINAPI HookedPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
         ImGui_ImplDX11_Init(g_device.Get(), g_context.Get());
         g_originalWndProc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&WndProc)));
+        PatchKeyboardPolling();
         g_width = desc.BufferDesc.Width;
         g_height = desc.BufferDesc.Height;
+        CenterCursor();
         CreateRenderTarget(swapchain);
         g_ready = true;
         module_log::Line("overlay ready: hwnd %p, %ux%u", g_window, g_width, g_height);
@@ -178,6 +348,7 @@ HRESULT WINAPI HookedPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
             // Take the mouse away from the game for as long as the menu is up.
             ClipCursor(nullptr);
             ReleaseCapture();
+            CenterCursor();
         }
         module_log::Line("Insert: menu %s", g_menuOpen ? "open" : "closed");
     }
@@ -187,15 +358,33 @@ HRESULT WINAPI HookedPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
     ImGui_ImplWin32_NewFrame();
 
     if (g_menuOpen) {
-        // The game hides the system cursor and reads the mouse as raw input, so
-        // WM_MOUSEMOVE is not reliable: draw our own cursor and feed the
-        // position from GetCursorPos. The clip rect is cleared every frame
-        // because the game re-applies it while it captures the mouse.
         ImGuiIO& io = ImGui::GetIO();
         io.MouseDrawCursor = true;
-        POINT point{};
-        if (GetCursorPos(&point) && ScreenToClient(g_window, &point))
-            io.AddMousePosEvent(static_cast<float>(point.x), static_cast<float>(point.y));
+
+        // Raw deltas drive a virtual cursor: the game hides and clips the system
+        // one, so GetCursorPos stays in the middle of the screen.
+        PendingInput pending;
+        {
+            std::lock_guard<std::mutex> lock(g_inputMutex);
+            pending = g_pending;
+            g_pending = PendingInput{};
+        }
+
+        const float maxX = static_cast<float>(g_width > 0 ? g_width - 1 : 0);
+        const float maxY = static_cast<float>(g_height > 0 ? g_height - 1 : 0);
+        g_cursorX = std::clamp(g_cursorX + static_cast<float>(pending.dx), 0.f, maxX);
+        g_cursorY = std::clamp(g_cursorY + static_cast<float>(pending.dy), 0.f, maxY);
+        io.AddMousePosEvent(g_cursorX, g_cursorY);
+
+        const int events[3] = {pending.left, pending.right, pending.middle};
+        for (int button = 0; button < 3; ++button) {
+            if (events[button] < 0) continue;
+            g_buttonState[button] = events[button] != 0;
+            io.AddMouseButtonEvent(button, g_buttonState[button]);
+        }
+        if (pending.wheel)
+            io.AddMouseWheelEvent(0.f, static_cast<float>(pending.wheel) / WHEEL_DELTA);
+
         ClipCursor(nullptr);
     } else {
         ImGui::GetIO().MouseDrawCursor = false;

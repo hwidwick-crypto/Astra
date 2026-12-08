@@ -17,7 +17,7 @@ add_library(AstraMain SHARED
 target_include_directories(AstraMain PRIVATE src vendor/imgui vendor/imgui/backends)
 target_compile_definitions(AstraMain PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AstraMain PRIVATE /W4 /utf-8 /permissive- /EHsc)
-target_link_libraries(AstraMain PRIVATE d3d11 dxgi)
+target_link_libraries(AstraMain PRIVATE d3d11 dxgi psapi)
 set_target_properties(AstraMain PROPERTIES
     OUTPUT_NAME "Astra-Main"
     PREFIX ""
