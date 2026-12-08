@@ -1,0 +1,6 @@
+#include <windows.h>
+1 RT_MANIFEST "app.manifest"
+101 ICON "app.ico"
+201 RCDATA "fonts/Inter-Regular.ttf"
+202 RCDATA "fonts/Inter-SemiBold.ttf"
+204 RCDATA "rage-mark.png"

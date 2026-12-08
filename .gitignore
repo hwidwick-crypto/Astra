@@ -1,0 +1,34 @@
+# Build output
+build/
+bin/
+dist/
+.vs/
+.tools/
+x64/
+*.user
+*.suo
+
+# Compiled artifacts
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.iobj
+*.ipdb
+*.recipe
+*.tlog
+*.log
+*.lastbuildstate
+*.FileListAbsolute.txt
+*.Build.CppClean.log
+CMakeCache.txt
+CMakeFiles/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local
+imgui.ini
+*.dmp
