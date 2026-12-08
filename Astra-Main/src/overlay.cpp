@@ -41,6 +41,7 @@ bool g_menuOpen = false;   // the game stays fully playable until Insert is pres
 bool g_insertDown = false;
 bool g_noRender = false;
 unsigned long long g_frames = 0;
+unsigned g_keyMessages = 0;   // keyboard messages the window received at all
 
 bool FlagExists(const wchar_t* name) {
     wchar_t base[MAX_PATH]{};
@@ -287,6 +288,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         PollInsert();
     }
 
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) ++g_keyMessages;
+
     // Focus transitions are logged: they explain the "game feels minimized"
     // reports (GTA5 muffles voice chat when it believes it lost focus).
     if (msg == WM_ACTIVATEAPP || msg == WM_ACTIVATE || msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
@@ -417,6 +420,10 @@ HRESULT WINAPI HookedPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
         g_width = desc.BufferDesc.Width;
         g_height = desc.BufferDesc.Height;
         CenterCursor();
+        // The probe window and the device may have disturbed activation; hand
+        // the foreground back so the game keeps rendering audio and input.
+        SetForegroundWindow(g_window);
+        SetActiveWindow(g_window);
         CreateRenderTarget(swapchain);
         g_ready = true;
         module_log::Line("overlay ready: hwnd %p, %ux%u", g_window, g_width, g_height);
@@ -485,8 +492,9 @@ HRESULT WINAPI HookedPresent(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
 
     ++g_frames;
     if (g_frames <= 3 || g_frames % 300 == 0) {
-        module_log::Line("frame %llu: draw lists %d, menu %s",
-            g_frames, ImGui::GetDrawData()->CmdListsCount, g_menuOpen ? "open" : "closed");
+        module_log::Line("frame %llu: draw lists %d, menu %s, focused %d, iconic %d, keys %u",
+            g_frames, ImGui::GetDrawData()->CmdListsCount, g_menuOpen ? "open" : "closed",
+            GetForegroundWindow() == g_window ? 1 : 0, IsIconic(g_window) ? 1 : 0, g_keyMessages);
     }
 
     const HRESULT present = g_present(swapchain, syncInterval, flags);
@@ -528,8 +536,10 @@ bool InstallHook() {
     wc.lpszClassName = L"AstraMainProbe";
     RegisterClassExW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"AstraMainProbe", WS_OVERLAPPEDWINDOW,
-        0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+    // Never activatable: a hidden probe window must not pull focus away from
+    // the game, otherwise GTA5 pauses and mutes its audio.
+    HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"AstraMainProbe",
+        WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {
         module_log::Line("probe window failed (%lu)", GetLastError());
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
